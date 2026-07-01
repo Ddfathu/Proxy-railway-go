@@ -1,64 +1,15 @@
 package main
 
 import (
-	"crypto/tls"
+	"bufio"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
-
-func handleTunneling(w http.ResponseWriter, r *http.Request) {
-	// Setup timeout biar koneksi gak gantung
-	destConn, err := net.DialTimeout("tcp", r.Host, 10*time.Second)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	}
-	defer destConn.Close()
-
-	// Ambil koneksi mentah (hijack) dari client
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
-		return
-	}
-	clientConn, _, err := hijacker.Hijack()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	}
-	defer clientConn.Close()
-
-	// Kirim status 200 Connection Established ke aplikasi VPN kamu
-	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-
-	// Lakukan copy data dua arah secara murni (TCP Passthrough)
-	go func() {
-		io.Copy(destConn, clientConn)
-	}()
-	io.Copy(clientConn, destConn)
-}
-
-func handleHTTP(w http.ResponseWriter, r *http.Request) {
-	// Menghandle request HTTP biasa jika ada
-	resp, err := http.DefaultTransport.RoundTrip(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	}
-	defer resp.Body.Close()
-	
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
-}
 
 func main() {
 	port := os.Getenv("PORT")
@@ -66,21 +17,88 @@ func main() {
 		port = "3000"
 	}
 
-	server := &http.Server{
-		Addr: ":" + port,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodConnect {
-				handleTunneling(w, r)
-			} else {
-				handleHTTP(w, r)
-			}
-		}),
-		// Disable TLS handshake internal agar tidak tabrakan dengan Railway
-		TLSConfig: &tls.Config{InsecureSkipVerify: true},
+	listener, err := net.Listen("tcp", "0.0.0.0:"+port)
+	if err != nil {
+		fmt.Printf("Error starting listener: %v\n", err)
+		return
+	}
+	defer listener.Close()
+
+	fmt.Printf("TCP Proxy Server running on port %s\n", port)
+
+	for {
+		clientConn, err := listener.Accept()
+		if err != nil {
+			continue
+		}
+		go handleClient(clientConn)
+	}
+}
+
+func handleClient(clientConn net.Conn) {
+	defer clientConn.Close()
+
+	// Set timeout awal untuk membaca request
+	clientConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+
+	reader := bufio.NewReader(clientConn)
+	req, err := http.ReadRequest(reader)
+	if err != nil {
+		return
 	}
 
-	fmt.Printf("HTTP Tunnel Proxy running on port %s...\n", port)
-	if err := server.ListenAndServe(); err != nil {
-		fmt.Println("Error starting server:", err)
+	// Reset timeout setelah request berhasil dibaca
+	clientConn.SetReadDeadline(time.Time{})
+
+	var targetAddr string
+	isConnect := req.Method == http.MethodConnect
+
+	if isConnect {
+		targetAddr = req.URL.Host
+		if !strings.Contains(targetAddr, ":") {
+			targetAddr += ":443"
+		}
+	} else {
+		targetAddr = req.Host
+		if !strings.Contains(targetAddr, ":") {
+			targetAddr += ":80"
+		}
 	}
+
+	// Dial ke website target (misal: Domainesia)
+	targetConn, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	if err != nil {
+		if isConnect {
+			clientConn.Write([]byte("HTTP/1.1 503 Service Unavailable\r\n\r\n"))
+		}
+		return
+	}
+	defer targetConn.Close()
+
+	if isConnect {
+		// Kirim balik status sukses ke aplikasi VPN
+		_, err = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		if err != nil {
+			return
+		}
+	} else {
+		// Jika HTTP biasa, teruskan request awal yang sempat dibaca
+		err = req.Write(targetConn)
+		if err != nil {
+			return
+		}
+	}
+
+	// Transfer data dua arah secara murni (Tunneling)
+	errChan := make(chan error, 2)
+	go func() {
+		_, err := io.Copy(targetConn, reader) // Gunakan reader agar sisa buffer terbawa
+		errChan <- err
+	}()
+	go func() {
+		_, err := io.Copy(clientConn, targetConn)
+		errChan <- err
+	}()
+
+	<-errChan
 }
