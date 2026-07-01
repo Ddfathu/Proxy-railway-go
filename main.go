@@ -19,12 +19,12 @@ func main() {
 
 	listener, err := net.Listen("tcp", "0.0.0.0:"+port)
 	if err != nil {
-		fmt.Printf("Error starting listener: %v\n", err)
+		fmt.Printf("Error: %v\n", err)
 		return
 	}
 	defer listener.Close()
 
-	fmt.Printf("TCP Proxy Server running on port %s\n", port)
+	fmt.Printf("Elite TCP Proxy Server running on port %s\n", port)
 
 	for {
 		clientConn, err := listener.Accept()
@@ -38,17 +38,20 @@ func main() {
 func handleClient(clientConn net.Conn) {
 	defer clientConn.Close()
 
-	// Set timeout awal untuk membaca request
 	clientConn.SetReadDeadline(time.Now().Add(15 * time.Second))
-
 	reader := bufio.NewReader(clientConn)
 	req, err := http.ReadRequest(reader)
 	if err != nil {
 		return
 	}
-
-	// Reset timeout setelah request berhasil dibaca
 	clientConn.SetReadDeadline(time.Time{})
+
+	// HAPUS HEADER PROXY (Biar jadi Elite / Anonymous Proxy)
+	// Ini kuncinya biar gak di-drop sama web cek host / cek ip
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+	req.Header.Del("X-Forwarded-For")
+	req.Header.Del("Via")
 
 	var targetAddr string
 	isConnect := req.Method == http.MethodConnect
@@ -65,7 +68,7 @@ func handleClient(clientConn net.Conn) {
 		}
 	}
 
-	// Dial ke website target (misal: Domainesia)
+	// Koneksi ke target
 	targetConn, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
 	if err != nil {
 		if isConnect {
@@ -76,23 +79,23 @@ func handleClient(clientConn net.Conn) {
 	defer targetConn.Close()
 
 	if isConnect {
-		// Kirim balik status sukses ke aplikasi VPN
+		// Kirim respon sukses established ke apk vpn
 		_, err = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		if err != nil {
 			return
 		}
 	} else {
-		// Jika HTTP biasa, teruskan request awal yang sempat dibaca
+		// Kirim request yang udah dibersihkan headernya (untuk HTTP biasa)
 		err = req.Write(targetConn)
 		if err != nil {
 			return
 		}
 	}
 
-	// Transfer data dua arah secara murni (Tunneling)
+	// Tunneling data murni
 	errChan := make(chan error, 2)
 	go func() {
-		_, err := io.Copy(targetConn, reader) // Gunakan reader agar sisa buffer terbawa
+		_, err := io.Copy(targetConn, reader)
 		errChan <- err
 	}()
 	go func() {
