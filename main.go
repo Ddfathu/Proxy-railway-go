@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -19,57 +18,67 @@ func main() {
 
 	listener, err := net.Listen("tcp", "0.0.0.0:"+port)
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
+		fmt.Printf("Error starting listener: %v\n", err)
 		return
 	}
 	defer listener.Close()
 
-	fmt.Printf("Elite TCP Proxy Server running on port %s\n", port)
+	fmt.Printf("Ultra Fast TCP Proxy Server running on port %s\n", port)
 
 	for {
 		clientConn, err := listener.Accept()
 		if err != nil {
 			continue
 		}
-		go handleClient(clientConn)
+		go handleRawConnection(clientConn)
 	}
 }
 
-func handleClient(clientConn net.Conn) {
+func handleRawConnection(clientConn net.Conn) {
 	defer clientConn.Close()
 
-	clientConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	// Timeout singkat untuk membaca header awal dari APK VPN
+	clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
 	reader := bufio.NewReader(clientConn)
-	req, err := http.ReadRequest(reader)
+	firstLine, err := reader.ReadString('\n')
 	if err != nil {
 		return
 	}
+
+	// Reset timeout setelah baris pertama terbaca
 	clientConn.SetReadDeadline(time.Time{})
 
-	// HAPUS HEADER PROXY (Biar jadi Elite / Anonymous Proxy)
-	// Ini kuncinya biar gak di-drop sama web cek host / cek ip
-	req.Header.Del("Proxy-Connection")
-	req.Header.Del("Proxy-Authorization")
-	req.Header.Del("X-Forwarded-For")
-	req.Header.Del("Via")
-
 	var targetAddr string
-	isConnect := req.Method == http.MethodConnect
+	isConnect := false
 
-	if isConnect {
-		targetAddr = req.URL.Host
-		if !strings.Contains(targetAddr, ":") {
-			targetAddr += ":443"
+	// Cek apakah method-nya CONNECT (HTTPS) atau GET/POST (HTTP biasa)
+	if strings.HasPrefix(firstLine, "CONNECT") {
+		isConnect = true
+		parts := strings.Split(firstLine, " ")
+		if len(parts) >= 2 {
+			targetAddr = parts[1]
 		}
 	} else {
-		targetAddr = req.Host
-		if !strings.Contains(targetAddr, ":") {
+		// Jika HTTP biasa, cari header Host secara manual di sisa buffer awal
+		targetAddr = parseHostFromHeaders(firstLine, reader)
+	}
+
+	if targetAddr == "" {
+		return
+	}
+
+	// Pastikan ada port-nya
+	if !strings.Contains(targetAddr, ":") {
+		if isConnect {
+			targetAddr += ":443"
+		} else {
 			targetAddr += ":80"
 		}
 	}
 
-	// Koneksi ke target
-	targetConn, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	// Hubungkan langsung ke website target (seperti check-host.net)
+	targetConn, err := net.DialTimeout("tcp", targetAddr, 7 * time.Second)
 	if err != nil {
 		if isConnect {
 			clientConn.Write([]byte("HTTP/1.1 503 Service Unavailable\r\n\r\n"))
@@ -79,23 +88,27 @@ func handleClient(clientConn net.Conn) {
 	defer targetConn.Close()
 
 	if isConnect {
-		// Kirim respon sukses established ke apk vpn
+		// Jawab ke APK VPN bahwa tunnel sudah terbentuk
 		_, err = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		if err != nil {
 			return
 		}
-	} else {
-		// Kirim request yang udah dibersihkan headernya (untuk HTTP biasa)
-		err = req.Write(targetConn)
-		if err != nil {
-			return
+		// Lewati sisa header CONNECT dari APK VPN hingga ketemu baris kosong (\r\n\r\n)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil || line == "\r\n" || line == "\n" {
+				break
+			}
 		}
+	} else {
+		// Jika HTTP biasa, tulis kembali baris pertama dan sisa data yang sudah sempat dibaca reader
+		targetConn.Write([]byte(firstLine))
 	}
 
-	// Tunneling data murni
+	// Pipa data dua arah secara murni (TCP Passthrough sekelas VLESS)
 	errChan := make(chan error, 2)
 	go func() {
-		_, err := io.Copy(targetConn, reader)
+		_, err := io.Copy(targetConn, reader) // Menguras sisa data di buffer reader
 		errChan <- err
 	}()
 	go func() {
@@ -104,4 +117,19 @@ func handleClient(clientConn net.Conn) {
 	}()
 
 	<-errChan
+}
+
+func parseHostFromHeaders(firstLine string, reader *bufio.Reader) string {
+	// Fallback jika HTTP biasa, cari baris "Host: ..."
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil || line == "\r\n" || line == "\n" {
+			break
+		}
+		if strings.HasPrefix(strings.ToLower(line), "host:") {
+			host := strings.TrimSpace(line[5:])
+			return host
+		}
+	}
+	return ""
 }
